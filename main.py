@@ -8,6 +8,7 @@ _ONES_CACHE = {}
 DP_WORK_LIMIT = 12_000_000
 BNB_BUDGET = 8000
 FRONTIER_CAP = 4000
+BNB_MIN_SPREAD = 1.02
 
 
 def _ones(B, fields):
@@ -22,13 +23,15 @@ def _ones(B, fields):
         k <<= 1
     full = (1 << (B * fields)) - 1
     x &= full
-    _ONES_CACHE[key] = (x, full)
-    return x, full
+    got = (x, full, x << (B - 1))
+    _ONES_CACHE[key] = got
+    return got
 
 
 def _eff_order(ws, vs):
     """Indices sorted by value/weight descending, exact."""
-    idx = sorted(range(len(ws)), key=lambda i: vs[i] / ws[i], reverse=True)
+    ratios = [v / w for w, v in zip(ws, vs)]
+    idx = sorted(range(len(ws)), key=ratios.__getitem__, reverse=True)
     for a, b in zip(idx, idx[1:]):
         if vs[a] * ws[b] < vs[b] * ws[a]:
             from functools import cmp_to_key
@@ -96,9 +99,10 @@ def frontier(ws, vs, W, S, cap=FRONTIER_CAP):
     shift = S.bit_length()
     M = (1 << shift) - 1
     K = [0]
+    br = bisect_right
     for w, v in zip(ws, vs):
         add = (w << shift) | v
-        cut = bisect_right(K, ((W - w + 1) << shift) - 1)
+        cut = br(K, ((W - w + 1) << shift) - 1)
         K += [k + add for k in K[:cut]]
         K.sort()
         out = []
@@ -178,6 +182,9 @@ def bnb(ws, vs, W, budget=BNB_BUDGET):
 
 
 def mitm(ws, vs, W, S):
+    """Meet in the middle: Horowitz-Sahni sorted subset generation per half
+    (Timsort merges the two sorted runs each level), Pareto envelope on the
+    second half, two-pointer combine."""
     n = len(ws)
     n1 = n // 2
     shift = S.bit_length()
@@ -188,12 +195,14 @@ def mitm(ws, vs, W, S):
         for w, v in zip(wsl, vsl):
             add = (w << shift) | v
             K += [k + add for k in K]
-        K.sort()
+            K.sort()
         return K
 
     K2 = enum(ws[n1:], vs[n1:])
     ew = []
     ev = []
+    ewa = ew.append
+    eva = ev.append
     best = -1
     lw = -1
     for k in K2:
@@ -205,31 +214,45 @@ def mitm(ws, vs, W, S):
             if w == lw:
                 ev[-1] = v
             else:
-                ew.append(w)
-                ev.append(v)
+                ewa(w)
+                eva(v)
                 lw = w
             best = v
-    K1 = [0]
-    for w, v in zip(ws[:n1], vs[:n1]):
-        add = (w << shift) | v
-        K1 += [k + add for k in K1]
-    w1s = [k >> shift for k in K1]
-    v1s = [k & M for k in K1]
+    K1 = enum(ws[:n1], vs[:n1])
     ans = 0
-    br = bisect_right
-    for w, v in zip(w1s, v1s):
+    j = len(ew) - 1
+    for k in K1:
+        w = k >> shift
         if w > W:
-            continue
-        t = v + ev[br(ew, W - w) - 1]
+            break
+        lim = W - w
+        while ew[j] > lim:
+            j -= 1
+        t = (k & M) + ev[j]
         if t > ans:
             ans = t
     return ans
 
 
-
 def cap_dp(ws, vs, W):
     if len(ws) > 64:
-        if W <= 200000:
+        if W <= 5000:
+            groups = [[] for _ in range(W + 1)]
+            for w, v in zip(ws, vs):
+                groups[w].append(v)
+            ws2 = []
+            vs2 = []
+            for w in range(1, W + 1):
+                g = groups[w]
+                if g:
+                    k = W // w
+                    if len(g) > k:
+                        g = nlargest(k, g)
+                    ws2.extend([w] * len(g))
+                    vs2.extend(g)
+            ws = ws2
+            vs = vs2
+        elif W <= 200000:
             groups = [None] * (W + 1)
             for w, v in zip(ws, vs):
                 g = groups[w]
@@ -269,8 +292,7 @@ def cap_dp(ws, vs, W):
             vs = vs2
     S = sum(vs)
     B = S.bit_length() + 2
-    ONES, FULL = _ones(B, W + 1)
-    HI = ONES << (B - 1)
+    ONES, FULL, HI = _ones(B, W + 1)
     BM1 = B - 1
     dp = 0
     if len(ws) < 32:
@@ -317,8 +339,7 @@ def val_dp(ws, vs, W, S):
         S = sum(vs)
     B = W.bit_length() + 2
     INF = 1 << (B - 2)
-    ONES, FULL = _ones(B, S + 1)
-    HI = ONES << (B - 1)
+    ONES, FULL, HI = _ones(B, S + 1)
     BM1 = B - 1
     INFONES = INF * ONES
     dp = INFONES ^ INF
@@ -338,16 +359,13 @@ def val_dp(ws, vs, W, S):
         f = t & HI
         mm = (f - (f >> BM1)) | f
         dp = dp ^ ((dp ^ cand) & mm)
-    mask = (1 << B) - 1
-    nbytes = ((S + 1) * B + 7) // 8
-    raw = dp.to_bytes(nbytes, 'little')
-    for k in range(S, -1, -1):
-        bit = k * B
-        byte = bit >> 3
-        f = (int.from_bytes(raw[byte:byte + 9], 'little') >> (bit & 7)) & mask
-        if f <= W:
-            return k
-    return 0
+    # SWAR extraction: highest field whose min-weight <= W.
+    # Per-field test a <= W via guard bit: ((W*ONES) | HI) - dp keeps the
+    # guard bit set exactly where dp_field <= W (INF fields exceed W).
+    m = (((W * ONES) | HI) - dp) & HI
+    if not m:
+        return 0
+    return ((m.bit_length() - 1) - BM1) // B
 
 
 def solve_core(ws, vs, W, S):
@@ -361,15 +379,28 @@ def solve_core(ws, vs, W, S):
     n = len(ws)
     if n == 0:
         return 0
+    if sum(ws) <= W:
+        return S
     Bc = S.bit_length() + 2
     Bv = W.bit_length() + 2
     cap_work = (W + 1) * Bc * n
     val_work = (S + 1) * Bv * n
     if n <= 34 and cap_work > DP_WORK_LIMIT and val_work > DP_WORK_LIMIT:
-        r = bnb(ws, vs, W)
-        if r is not None:
-            return r
-        r = frontier(ws, vs, W, S)
+        # LP branch-and-bound only pays when densities differ enough for its
+        # bound to bite; near-proportional cases go straight to frontier/MITM.
+        dmin = min(v / w for w, v in zip(ws, vs))
+        dmax = max(v / w for w, v in zip(ws, vs))
+        spread = dmax / dmin
+        if spread >= BNB_MIN_SPREAD:
+            r = bnb(ws, vs, W, budget=3000 if spread < 1.1 else BNB_BUDGET)
+            if r is not None:
+                return r
+        # Frontier fail-fast: near-proportional cases with many distinct
+        # weights almost never keep a small frontier; cap the attempt low.
+        fcap = FRONTIER_CAP
+        if spread < BNB_MIN_SPREAD and len(set(ws)) > 10:
+            fcap = 1500
+        r = frontier(ws, vs, W, S, cap=fcap)
         if r is not None:
             return r
         return mitm(ws, vs, W, S)
@@ -380,6 +411,13 @@ def solve_core(ws, vs, W, S):
 
 def solve(ws, vs, W, S):
     n = len(ws)
+    if n <= 24 and W <= 512:
+        # Tiny cases: SWAR capacity DP directly, skipping dispatch scans.
+        Bc = S.bit_length() + 2
+        Bv = W.bit_length() + 2
+        if (W + 1) * Bc <= (S + 1) * Bv:
+            return cap_dp(ws, vs, W)
+        return val_dp(ws, vs, W, S)
     if n >= 25 and W > 200 and S > 100:
         Bc = S.bit_length() + 2
         Bv = W.bit_length() + 2
@@ -413,6 +451,12 @@ def main():
         W = nums[i + 1]
         i += 2
         seg_end = i + 2 * N
+        # All-fit fast path: C-speed slice sums. sum(weights) <= W implies
+        # no item exceeds W, so the answer is the plain value sum.
+        if sum(nums[i:seg_end:2]) <= W:
+            ap(str(sum(nums[i + 1:seg_end:2])))
+            i = seg_end
+            continue
         ws = []
         vs = []
         wa = ws.append
